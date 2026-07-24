@@ -50,6 +50,14 @@ class TestDoctor:
                 "tier": 0,
                 "backends": ["requests"],
                 "active_backend": "requests",
+                "backend_installed": True,
+                "configured": True,
+                "authenticated": None,
+                "network_accessible": None,
+                "sandbox_accessible": None,
+                "available": True,
+                "failure_kind": None,
+                "reason": "可抓取网页",
             },
             "github": {
                 "status": "warn",
@@ -58,6 +66,14 @@ class TestDoctor:
                 "tier": 0,
                 "backends": ["gh"],
                 "active_backend": None,
+                "backend_installed": None,
+                "configured": None,
+                "authenticated": None,
+                "network_accessible": None,
+                "sandbox_accessible": None,
+                "available": False,
+                "failure_kind": None,
+                "reason": "gh 未安装",
             },
             "exa_search": {
                 "status": "off",
@@ -66,6 +82,14 @@ class TestDoctor:
                 "tier": 1,
                 "backends": ["Exa"],
                 "active_backend": None,
+                "backend_installed": None,
+                "configured": None,
+                "authenticated": None,
+                "network_accessible": None,
+                "sandbox_accessible": None,
+                "available": False,
+                "failure_kind": None,
+                "reason": "mcporter 未配置",
             },
         }
 
@@ -124,3 +148,19 @@ def test_stale_active_backend_does_not_leak_into_errored_result(monkeypatch):
     results = doctor.check_all(config=None)
     assert results["boom"]["status"] == "error"
     assert results["boom"]["active_backend"] is None
+    assert results["boom"]["network_accessible"] is None
+    assert results["boom"]["available"] is False
+    assert results["boom"]["failure_kind"] == "backend_error"
+
+
+def test_health_fields_identify_network_and_sandbox_failures():
+    sandbox = doctor._health_fields("error", None, PermissionError("denied"))
+    assert sandbox["sandbox_accessible"] is False
+    assert sandbox["failure_kind"] == "sandbox_blocked"
+
+    unknown = doctor._health_fields("warn", None, None)
+    assert unknown["backend_installed"] is None
+    assert unknown["configured"] is None
+    assert unknown["authenticated"] is None
+    assert unknown["network_accessible"] is None
+    assert unknown["sandbox_accessible"] is None

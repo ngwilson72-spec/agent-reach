@@ -4,9 +4,50 @@
 Each channel knows how to check itself. Doctor just collects the results.
 """
 
-from typing import Dict
-from agent_reach.config import Config
+from pathlib import Path
+from typing import Dict, TypedDict
+
 from agent_reach.channels import get_all_channels
+from agent_reach.config import Config
+
+
+def _escape_markup(value: str) -> str:
+    try:
+        from rich.markup import escape
+    except ImportError:
+        return value
+    return escape(value)
+
+
+class HealthFields(TypedDict):
+    backend_installed: bool | None
+    configured: bool | None
+    authenticated: bool | None
+    network_accessible: bool | None
+    sandbox_accessible: bool | None
+    available: bool
+    failure_kind: str | None
+
+
+def _health_fields(
+    status: str, active_backend: str | None, error: Exception | None
+) -> HealthFields:
+    """Report only independently observed facts; unknown facts stay null."""
+    fields: HealthFields = {
+        "backend_installed": True if active_backend is not None else None,
+        "configured": True if status == "ok" else None,
+        "authenticated": None,
+        "network_accessible": None,
+        "sandbox_accessible": None,
+        "available": status == "ok",
+        "failure_kind": None,
+    }
+    if isinstance(error, PermissionError):
+        fields["sandbox_accessible"] = False
+        fields["failure_kind"] = "sandbox_blocked"
+    elif error is not None:
+        fields["failure_kind"] = "backend_error"
+    return fields
 
 
 def check_all(config: Config) -> Dict[str, dict]:
@@ -17,6 +58,7 @@ def check_all(config: Config) -> Dict[str, dict]:
     """
     results = {}
     for ch in get_all_channels():
+        error = None
         try:
             status, message = ch.check(config)
             active = getattr(ch, "active_backend", None)
@@ -24,6 +66,7 @@ def check_all(config: Config) -> Dict[str, dict]:
             # Channels are registry singletons: a stale active_backend from a
             # previous check must not leak into an errored result.
             status, message, active = "error", f"体检异常：{e}", None
+            error = e
         results[ch.name] = {
             "status": status,
             "name": ch.description,
@@ -31,6 +74,8 @@ def check_all(config: Config) -> Dict[str, dict]:
             "tier": ch.tier,
             "backends": ch.backends,
             "active_backend": active,
+            **_health_fields(status, active, error),
+            "reason": message,
         }
     return results
 
@@ -46,11 +91,6 @@ def _name_msg(r: dict, escape) -> str:
 
 def format_report(results: Dict[str, dict]) -> str:
     """Format results as a readable text report (with Rich markup)."""
-    try:
-        from rich.markup import escape
-    except ImportError:
-        escape = lambda x: x
-
     lines = []
     lines.append("[bold cyan]Agent Reach 状态[/bold cyan]")
     lines.append("[cyan]" + "=" * 40 + "[/cyan]")
@@ -64,7 +104,7 @@ def format_report(results: Dict[str, dict]) -> str:
     lines.append("[bold]✅ 装好即用：[/bold]")
     for key, r in results.items():
         if r["tier"] == 0:
-            name_msg = _name_msg(r, escape)
+            name_msg = _name_msg(r, _escape_markup)
             if r["status"] == "ok":
                 lines.append(f"  [green]✅[/green] {name_msg}")
             elif r["status"] == "warn":
@@ -80,7 +120,7 @@ def format_report(results: Dict[str, dict]) -> str:
         lines.append("")
         lines.append("[bold]可选渠道（已安装）：[/bold]")
         for key, r in tier1_active.items():
-            lines.append(f"  [green]✅[/green] {_name_msg(r, escape)}")
+            lines.append(f"  [green]✅[/green] {_name_msg(r, _escape_markup)}")
 
     # Tier 2 — optional complex setup
     tier2 = {k: r for k, r in results.items() if r["tier"] == 2}
@@ -91,7 +131,7 @@ def format_report(results: Dict[str, dict]) -> str:
             lines.append("")
             lines.append("[bold]可选渠道（已安装）：[/bold]")
         for key, r in tier2_active.items():
-            lines.append(f"  [green]✅[/green] {_name_msg(r, escape)}")
+            lines.append(f"  [green]✅[/green] {_name_msg(r, _escape_markup)}")
 
     lines.append("")
     status_color = "green" if ok_count == total else ("yellow" if ok_count > 0 else "red")
@@ -111,7 +151,7 @@ def format_report(results: Dict[str, dict]) -> str:
     import stat
     import sys
 
-    config_path = Config.CONFIG_DIR / "config.yaml"
+    config_path = Path(os.environ.get("AGENT_REACH_HOME", Config.CONFIG_DIR)) / "config.yaml"
     if config_path.exists() and sys.platform != "win32":
         try:
             mode = config_path.stat().st_mode
