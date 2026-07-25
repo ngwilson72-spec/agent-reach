@@ -13,6 +13,7 @@ Designed to be importable from channels (e.g. YouTubeChannel.transcribe).
 
 from __future__ import annotations
 
+import base64
 import ipaddress
 import math
 import shutil
@@ -45,6 +46,11 @@ PROVIDERS = {
         "endpoint": "https://api.openai.com/v1/audio/transcriptions",
         "model": "whisper-1",
         "key_field": "openai_api_key",
+    },
+    "openrouter": {
+        "endpoint": "https://openrouter.ai/api/v1/audio/transcriptions",
+        "model": "openai/whisper-1",
+        "key_field": "openrouter_api_key",
     },
 }
 
@@ -329,6 +335,39 @@ def transcribe_chunk(
         )
 
     info = PROVIDERS[provider]
+
+    # OpenRouter's /audio/transcriptions is NOT OpenAI-compatible: it expects a
+    # JSON body with base64-encoded audio (`input_audio.data`) and returns JSON
+    # (`{"text": ...}`), unlike Groq/OpenAI which take a multipart file upload
+    # and can return plain text. Branch here so each provider gets its format.
+    if provider == "openrouter":
+        audio_b64 = base64.b64encode(chunk.read_bytes()).decode("ascii")
+        fmt = chunk.suffix.lstrip(".").lower() or "m4a"
+        try:
+            resp = requests.post(
+                info["endpoint"],
+                headers={
+                    "Authorization": f"Bearer {key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": info["model"],
+                    "input_audio": {"data": audio_b64, "format": fmt},
+                },
+                timeout=timeout,
+            )
+        except requests.RequestException as e:
+            raise TranscribeError(f"{provider}: network error: {e}") from e
+
+        if not resp.ok:
+            raise TranscribeError(f"{provider}: HTTP {resp.status_code}: {resp.text[:300]}")
+        try:
+            return resp.json()["text"]
+        except (ValueError, KeyError, TypeError) as e:
+            raise TranscribeError(
+                f"{provider}: unexpected response: {resp.text[:300]}"
+            ) from e
+
     with chunk.open("rb") as fh:
         try:
             resp = requests.post(
@@ -351,7 +390,9 @@ def _provider_order(provider: str) -> List[str]:
         return ["groq", "openai"]
     if provider in PROVIDERS:
         return [provider]
-    raise TranscribeError(f"unknown provider: {provider} (use groq|openai|auto)")
+    raise TranscribeError(
+        f"unknown provider: {provider} (use groq|openai|openrouter|auto)"
+    )
 
 
 def transcribe(
@@ -363,8 +404,9 @@ def transcribe(
 ) -> str:
     """Transcribe a URL or local file path. Returns the joined transcript text.
 
-    `provider` is one of `auto` (groq → openai), `groq`, or `openai`.
-    `out_dir` defaults to a fresh temp directory; intermediate files stay there.
+    `provider` is one of `auto` (groq → openai), `groq`, `openai`, or
+    `openrouter`. `out_dir` defaults to a fresh temp directory; intermediate
+    files stay there.
     """
     cfg = config or Config()
     order = _provider_order(provider)
