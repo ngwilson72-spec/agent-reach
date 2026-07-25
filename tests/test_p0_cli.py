@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 import sys
@@ -192,6 +193,7 @@ def test_install_does_not_implicitly_read_browser_cookies(monkeypatch, tmp_path,
         Namespace(
             env="local",
             proxy="",
+            system=True,
             safe=False,
             dry_run=False,
             channels="twitter",
@@ -371,6 +373,33 @@ def test_twitter_configure_never_runs_upstream_browser_fallback(
     assert "Twitter access works" not in output
 
 
+def test_twitter_cookies_can_be_read_from_stdin(
+    isolated_home, monkeypatch, capsys
+):
+    monkeypatch.setattr(cli, "_configure_logging", lambda _verbose=False: None)
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+    monkeypatch.setattr(
+        cli.sys,
+        "stdin",
+        io.StringIO("auth_token=stdin-auth; ct0=stdin-ct0\n"),
+    )
+    monkeypatch.setattr(
+        cli.sys,
+        "argv",
+        ["agent-reach", "configure", "twitter-cookies", "--stdin"],
+    )
+
+    cli.main()
+
+    env_file = isolated_home / ".agent-reach" / "twitter.env"
+    payload = env_file.read_text(encoding="utf-8")
+    assert "stdin-auth" in payload
+    assert "stdin-ct0" in payload
+    output = capsys.readouterr().out
+    assert "stdin-auth" not in output
+    assert "stdin-ct0" not in output
+
+
 def test_doctor_never_installs_or_updates_skill(monkeypatch, capsys):
     """A diagnostic command is read-only and must not mutate agent instructions."""
     import agent_reach.config as config_module
@@ -542,6 +571,80 @@ def test_system_install_uses_ytdlp_first_user_config(
     assert not (tmp_path / ".legacy-config" / "config").exists()
 
 
+def test_system_install_never_bootstraps_remote_package_sources(
+    monkeypatch, capsys
+):
+    """Even explicit system mode must leave missing system packages to the user."""
+    import builtins
+    import platform
+    import shutil
+
+    commands = []
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    monkeypatch.setattr(
+        builtins,
+        "open",
+        lambda *_args, **_kwargs: pytest.fail(
+            "installer must not write system package source files"
+        ),
+    )
+
+    def fake_run(args, **_kwargs):
+        commands.append(args)
+        return _docker_result(args, stdout="amd64\n")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    cli._install_system_deps()
+
+    assert commands == []
+    output = capsys.readouterr().out
+    assert "https://cli.github.com" in output
+    assert "https://nodejs.org" in output
+
+
+def test_system_install_does_not_report_failed_undici_as_success(
+    monkeypatch, capsys
+):
+    import shutil
+
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda name: f"/usr/bin/{name}"
+        if name in {"gh", "node", "npm"}
+        else None,
+    )
+
+    def fake_run(args, **_kwargs):
+        if args[1:3] == ["root", "-g"]:
+            return _docker_result(args, stdout="/missing/npm-root\n")
+        return _docker_result(args, returncode=1, stderr="install failed")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    cli._install_system_deps()
+
+    output = capsys.readouterr().out
+    assert "✅ undici installed" not in output
+    assert "undici install failed" in output
+
+
+def test_install_dry_run_never_suggests_remote_setup_scripts(
+    monkeypatch, capsys
+):
+    import shutil
+
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+
+    cli._install_system_deps_dryrun()
+
+    output = capsys.readouterr().out
+    assert "curl" not in output
+    assert "https://nodejs.org" in output
+
+
 @pytest.mark.parametrize(
     "yt_dlp_version",
     [None, "2025.10.22", "not-a-stable-version"],
@@ -602,16 +705,17 @@ def test_mcporter_install_adds_exa_to_home_scope(monkeypatch):
     import shutil
 
     calls = []
+    mcporter_path = r"C:\Users\neo\AppData\Roaming\npm\mcporter.CMD"
 
     monkeypatch.setattr(
         shutil,
         "which",
-        lambda name: "/usr/bin/mcporter" if name == "mcporter" else None,
+        lambda name: mcporter_path if name == "mcporter" else None,
     )
 
     def fake_run(args, **_kwargs):
         calls.append(args)
-        if args == ["mcporter", "config", "list", "--json"]:
+        if args == [mcporter_path, "config", "list", "--json"]:
             return _docker_result(args, stdout='{"servers": []}')
         return _docker_result(args)
 
@@ -620,7 +724,7 @@ def test_mcporter_install_adds_exa_to_home_scope(monkeypatch):
     cli._install_mcporter()
 
     assert [
-        "mcporter",
+        mcporter_path,
         "config",
         "add",
         "exa",
@@ -628,7 +732,7 @@ def test_mcporter_install_adds_exa_to_home_scope(monkeypatch):
         "--scope",
         "home",
     ] in calls
-    assert ["mcporter", "config", "list", "--json"] in calls
+    assert [mcporter_path, "config", "list", "--json"] in calls
 
 
 def test_mcporter_install_does_not_treat_metadata_as_exa_server(
@@ -639,6 +743,7 @@ def test_mcporter_install_does_not_treat_metadata_as_exa_server(
     import shutil
 
     calls = []
+    mcporter_path = "/usr/bin/mcporter"
     payload = {
         "servers": [
             {
@@ -652,12 +757,12 @@ def test_mcporter_install_does_not_treat_metadata_as_exa_server(
     monkeypatch.setattr(
         shutil,
         "which",
-        lambda name: "/usr/bin/mcporter" if name == "mcporter" else None,
+        lambda name: mcporter_path if name == "mcporter" else None,
     )
 
     def fake_run(args, **_kwargs):
         calls.append(args)
-        if args == ["mcporter", "config", "list", "--json"]:
+        if args == [mcporter_path, "config", "list", "--json"]:
             return _docker_result(args, stdout=json.dumps(payload))
         return _docker_result(args)
 
@@ -666,7 +771,7 @@ def test_mcporter_install_does_not_treat_metadata_as_exa_server(
     cli._install_mcporter()
 
     assert [
-        "mcporter",
+        mcporter_path,
         "config",
         "add",
         "exa",

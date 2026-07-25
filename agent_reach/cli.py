@@ -5,17 +5,18 @@ Agent Reach CLI — installer, doctor, and configuration tool.
 Usage:
     agent-reach install --env=auto
     agent-reach doctor
-    agent-reach configure twitter-cookies "auth_token=xxx; ct0=yyy"
+    agent-reach configure twitter-cookies --stdin
     agent-reach setup
 """
 
-import sys
 import argparse
 import json
 import os
+import sys
 import time
 
 from agent_reach import __version__
+from agent_reach.utils.process import resolve_command
 
 # Pinned to the 0.4.2 state — PyPI still only has 0.4.1 (upstream issue #10).
 _RDT_GIT_SOURCE = "git+https://github.com/public-clis/rdt-cli.git@5e4fb3720d5c174e976cd425ccc3b879d52cac66"
@@ -68,8 +69,17 @@ def main():
     p_install.add_argument("--proxy", default="",
                            help="Network proxy saved for agents to export as HTTP(S)_PROXY "
                                 "in restricted networks (http://user:pass@ip:port)")
-    p_install.add_argument("--safe", action="store_true",
-                           help="Safe mode: skip automatic system changes, show what's needed instead")
+    install_mode = p_install.add_mutually_exclusive_group()
+    install_mode.add_argument(
+        "--system",
+        action="store_true",
+        help="Explicitly allow global tool installation and Agent Reach-managed writes",
+    )
+    install_mode.add_argument(
+        "--safe",
+        action="store_true",
+        help="Safe check-only mode (default; retained for compatibility)",
+    )
     p_install.add_argument("--dry-run", action="store_true",
                            help="Show what would be done without making any changes")
     p_install.add_argument("--channels", default="",
@@ -85,6 +95,11 @@ def main():
                                  "xhs-cookies"],
                         help="What to configure (omit if using --from-browser)")
     p_conf.add_argument("value", nargs="*", help="The value(s) to set")
+    p_conf.add_argument(
+        "--stdin",
+        action="store_true",
+        help="Read the value from standard input instead of command arguments",
+    )
     p_conf.add_argument("--from-browser", metavar="BROWSER",
                         choices=["chrome", "firefox", "edge", "brave", "opera"],
                         help="Extract cookies for one explicitly selected platform")
@@ -132,7 +147,12 @@ def main():
     p_tr = sub.add_parser("transcribe", help="Transcribe a URL or local audio file (Whisper via Groq/OpenAI)")
     p_tr.add_argument("source", help="Audio/video URL or local file path")
     p_tr.add_argument("--provider", choices=["auto", "groq", "openai"], default="auto",
-                      help="Transcription provider (default: auto = groq → openai fallback)")
+                      help="Transcription provider (default: first configured provider)")
+    p_tr.add_argument(
+        "--allow-provider-fallback",
+        action="store_true",
+        help="On provider failure, allow sending audio to the next configured provider",
+    )
     p_tr.add_argument("-o", "--output", default=None,
                       help="Write transcript to a file instead of stdout")
 
@@ -147,6 +167,8 @@ def main():
     args = parser.parse_args()
 
     if args.command == "configure" and args.from_browser:
+        if args.stdin:
+            p_conf.error("--stdin cannot be combined with --from-browser")
         if not args.platform:
             p_conf.error("--platform is required with --from-browser")
         manual_keys = {
@@ -165,6 +187,8 @@ def main():
         if args.sync_legacy_twitter:
             p_conf.error("--sync-legacy-twitter is only valid with twitter-cookies")
     elif args.command == "configure":
+        if args.stdin and args.value:
+            p_conf.error("--stdin cannot be combined with a positional value")
         if args.profile or args.platform:
             p_conf.error("--platform/--profile require --from-browser")
         if args.sync_legacy_twitter and args.key != "twitter-cookies":
@@ -213,7 +237,7 @@ def _cmd_install(args):
     from agent_reach.config import Config
     from agent_reach.doctor import check_all, format_report
 
-    safe_mode = args.safe
+    safe_mode = args.safe or not getattr(args, "system", False)
     dry_run = args.dry_run
 
     # Validate channel names before constructing config or changing the system.
@@ -277,9 +301,9 @@ def _cmd_install(args):
         env = _detect_environment()
 
     if env == "server":
-        print(f"Environment: Server/VPS (auto-detected)")
+        print("Environment: Server/VPS (auto-detected)")
     else:
-        print(f"Environment: Local computer (auto-detected)")
+        print("Environment: Local computer (auto-detected)")
 
     server_skipped_opencli_channels = set()
     if env == "server" and requested_channels:
@@ -295,7 +319,7 @@ def _cmd_install(args):
         else:
             config.set("proxy", args.proxy)
             config.set("bilibili_proxy", args.proxy)  # legacy key
-            print(f"✅ 代理已保存（Agent 访问受限网络时使用）")
+            print("✅ 代理已保存（Agent 访问受限网络时使用）")
 
     # ── Install core system dependencies (lightweight, always) ──
     print()
@@ -344,8 +368,7 @@ def _cmd_install(args):
         for channel in sorted(requested_channels & COOKIE_CHANNELS):
             if channel == "twitter":
                 print(
-                    "  agent-reach configure twitter-cookies "
-                    "'<Cookie-Editor Header String>'"
+                    "  agent-reach configure twitter-cookies --stdin"
                 )
             elif channel == "xiaohongshu":
                 print(
@@ -412,9 +435,9 @@ def _cmd_install(args):
 
 def _install_skill(force: bool = True):
     """Install Agent Reach as an agent skill (OpenClaw / Claude Code / .agents)."""
+    import importlib.resources
     import os
     import shutil
-    import importlib.resources
 
     def _is_english_locale(value: str) -> bool:
         normalized = value.strip().lower()
@@ -588,11 +611,9 @@ def _cmd_format(args):
 
 
 def _install_system_deps():
-    """Install system-level dependencies: gh CLI, Node.js (for mcporter)."""
+    """Configure optional tooling without bootstrapping OS package sources."""
     import shutil
     import subprocess
-    import platform
-    import tempfile
 
     print("Checking system dependencies...")
 
@@ -600,93 +621,48 @@ def _install_system_deps():
     if shutil.which("gh"):
         print("  ✅ gh CLI already installed")
     else:
-        print("  Installing gh CLI...")
-        os_type = platform.system().lower()
-        if os_type == "linux":
-            try:
-                # Official GitHub apt source setup without invoking a shell.
-                keyring_path = "/usr/share/keyrings/githubcli-archive-keyring.gpg"
-                list_path = "/etc/apt/sources.list.d/github-cli.list"
-                arch = subprocess.run(
-                    ["dpkg", "--print-architecture"],
-                    capture_output=True, encoding="utf-8", errors="replace", timeout=10,
-                ).stdout.strip() or "amd64"
-                subprocess.run(
-                    ["curl", "-fsSL", "https://cli.github.com/packages/githubcli-archive-keyring.gpg", "-o", keyring_path],
-                    capture_output=True, timeout=60,
-                )
-                repo_line = (
-                    f"deb [arch={arch} signed-by={keyring_path}] "
-                    "https://cli.github.com/packages stable main\n"
-                )
-                with open(list_path, "w", encoding="utf-8") as f:
-                    f.write(repo_line)
-                subprocess.run(["apt-get", "update", "-qq"], capture_output=True, timeout=60)
-                subprocess.run(["apt-get", "install", "-y", "-qq", "gh"], capture_output=True, timeout=60)
-                if shutil.which("gh"):
-                    print("  ✅ gh CLI installed")
-                else:
-                    print("  [!]  gh CLI install failed. You can try: snap install gh, or download from https://github.com/cli/cli/releases")
-            except Exception:
-                print("  [!]  gh CLI install failed. You can try: snap install gh, or download from https://github.com/cli/cli/releases")
-        elif os_type == "darwin":
-            if shutil.which("brew"):
-                try:
-                    subprocess.run(["brew", "install", "gh"], capture_output=True, timeout=120)
-                    if shutil.which("gh"):
-                        print("  ✅ gh CLI installed")
-                    else:
-                        print("  [!]  gh CLI install failed. Try: brew install gh")
-                except Exception:
-                    print("  [!]  gh CLI install failed. Try: brew install gh")
-            else:
-                print("  [!]  gh CLI not found. Install: https://cli.github.com")
-        else:
-            print("  [!]  gh CLI not found. Install: https://cli.github.com")
+        print("  -- gh CLI not found. Install it manually: https://cli.github.com")
 
     # ── Node.js (needed for mcporter) ──
     if shutil.which("node") and shutil.which("npm"):
         print("  ✅ Node.js already installed")
     else:
-        print("  Installing Node.js...")
-        try:
-            # Use NodeSource setup script without invoking a shell pipeline.
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".sh") as tf:
-                script_path = tf.name
-            subprocess.run(
-                ["curl", "-fsSL", "https://deb.nodesource.com/setup_22.x", "-o", script_path],
-                capture_output=True, timeout=60,
-            )
-            subprocess.run(
-                ["bash", script_path],
-                capture_output=True, timeout=120,
-            )
-            try:
-                os.unlink(script_path)
-            except Exception:
-                pass
-            subprocess.run(
-                ["apt-get", "install", "-y", "-qq", "nodejs"],
-                capture_output=True, timeout=120,
-            )
-            if shutil.which("node"):
-                print("  ✅ Node.js installed")
-            else:
-                print("  [!]  Node.js install failed. Try: apt install nodejs npm, or nvm install 22, or download from https://nodejs.org")
-        except Exception:
-            print("  [!]  Node.js install failed. Try: apt install nodejs npm, or nvm install 22, or download from https://nodejs.org")
+        print("  -- Node.js not found. Install it manually: https://nodejs.org")
 
     # ── undici (proxy support for Node.js fetch) ──
     npm_cmd = shutil.which("npm")
     if npm_cmd:
-        npm_root = subprocess.run([npm_cmd, "root", "-g"], capture_output=True, encoding="utf-8", errors="replace", timeout=5).stdout.strip()
+        npm_root_result = subprocess.run(
+            [npm_cmd, "root", "-g"],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+        npm_root = (
+            npm_root_result.stdout.strip()
+            if npm_root_result.returncode == 0
+            else ""
+        )
         undici_path = os.path.join(npm_root, "undici", "index.js") if npm_root else ""
         if os.path.exists(undici_path):
             print("  ✅ undici already installed (Node.js proxy support)")
         else:
             try:
-                subprocess.run([npm_cmd, "install", "-g", "undici"], capture_output=True, encoding="utf-8", errors="replace", timeout=60)
-                print("  ✅ undici installed (Node.js proxy support)")
+                result = subprocess.run(
+                    [npm_cmd, "install", "-g", "undici"],
+                    capture_output=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=60,
+                )
+                if result.returncode == 0:
+                    print("  ✅ undici installed (Node.js proxy support)")
+                else:
+                    print(
+                        "  -- undici install failed "
+                        "(optional — may not work behind proxies)"
+                    )
             except Exception:
                 print("  -- undici install failed (optional — may not work behind proxies)")
 
@@ -776,6 +752,7 @@ def _install_system_deps():
 def _install_xiaoyuzhou_deps():
     """Install Xiaoyuzhou podcast transcription script."""
     import shutil
+
     from agent_reach.config import Config
 
     config = Config()
@@ -829,7 +806,8 @@ def _install_twitter_deps():
                       ("uv", ["uv", "tool", "install", "twitter-cli"])]:
         if shutil.which(tool):
             try:
-                subprocess.run(cmd, capture_output=True, encoding="utf-8",
+                subprocess.run([resolve_command(tool), *cmd[1:]],
+                               capture_output=True, encoding="utf-8",
                                errors="replace", timeout=120)
                 if shutil.which("twitter"):
                     print("  ✅ twitter-cli installed")
@@ -899,7 +877,7 @@ def _install_opencli_deps():
 
     try:
         subprocess.run(
-            ["npm", "install", "-g", OPENCLI_PACKAGE],
+            [resolve_command("npm"), "install", "-g", OPENCLI_PACKAGE],
             capture_output=True, encoding="utf-8", errors="replace", timeout=300,
         )
     except Exception:
@@ -948,7 +926,8 @@ def _install_rdt_cli():
     ]:
         if shutil.which(tool):
             try:
-                subprocess.run(cmd, capture_output=True, encoding="utf-8",
+                subprocess.run([resolve_command(tool), *cmd[1:]],
+                               capture_output=True, encoding="utf-8",
                                errors="replace", timeout=120)
                 if shutil.which("rdt"):
                     print("  ✅ rdt-cli installed")
@@ -971,7 +950,8 @@ def _install_bili_deps():
                       ("uv", ["uv", "tool", "install", "bilibili-cli"])]:
         if shutil.which(tool):
             try:
-                subprocess.run(cmd, capture_output=True, encoding="utf-8",
+                subprocess.run([resolve_command(tool), *cmd[1:]],
+                               capture_output=True, encoding="utf-8",
                                errors="replace", timeout=120)
                 if shutil.which("bili"):
                     print("  ✅ bili-cli installed")
@@ -1017,8 +997,8 @@ def _install_system_deps_dryrun():
     print("[dry-run] System dependency check:")
 
     checks = [
-        ("gh CLI", ["gh"], "apt install gh / brew install gh"),
-        ("Node.js", ["node"], "curl NodeSource setup | bash + apt install nodejs"),
+        ("gh CLI", ["gh"], "https://cli.github.com"),
+        ("Node.js", ["node"], "https://nodejs.org"),
     ]
 
     for label, binaries, method in checks:
@@ -1026,7 +1006,7 @@ def _install_system_deps_dryrun():
         if found:
             print(f"  ✅ {label}: already installed, skip")
         else:
-            print(f"  {label}: would install via: {method}")
+            print(f"  {label}: manual install required: {method}")
 
 
 
@@ -1047,7 +1027,7 @@ def _install_mcporter():
             return
         try:
             subprocess.run(
-                ["npm", "install", "-g", "mcporter"],
+                [resolve_command("npm"), "install", "-g", "mcporter"],
                 capture_output=True, encoding="utf-8", errors="replace", timeout=120,
             )
             if shutil.which("mcporter"):
@@ -1067,7 +1047,7 @@ def _install_mcporter():
         )
 
         r = subprocess.run(
-            ["mcporter", "config", "list", "--json"],
+            [resolve_command("mcporter"), "config", "list", "--json"],
             capture_output=True,
             encoding="utf-8",
             errors="replace",
@@ -1079,7 +1059,7 @@ def _install_mcporter():
         if "exa" not in server_names:
             add_result = subprocess.run(
                 [
-                    "mcporter",
+                    resolve_command("mcporter"),
                     "config",
                     "add",
                     "exa",
@@ -1232,7 +1212,15 @@ def _cmd_configure(args):
         )
         return
 
-    value = " ".join(args.value) if args.value else ""
+    if getattr(args, "stdin", False):
+        max_stdin_bytes = 1024 * 1024
+        value = sys.stdin.read(max_stdin_bytes + 1)
+        if len(value.encode("utf-8")) > max_stdin_bytes:
+            print("Configuration input exceeds 1 MiB limit", file=sys.stderr)
+            raise SystemExit(1)
+        value = value.strip()
+    else:
+        value = " ".join(args.value) if args.value else ""
     if not value:
         print(f"Missing value for {args.key}")
         raise SystemExit(1)
@@ -1254,10 +1242,27 @@ def _cmd_configure(args):
         auth_token, ct0 = _parse_twitter_cookie_input(value)
 
         if auth_token and ct0:
+            from agent_reach.utils.paths import PrivatePathError
+
             config.set("twitter_auth_token", auth_token)
             config.set("twitter_ct0", ct0)
+            try:
+                _write_twitter_env(auth_token, ct0)
+            except (OSError, ValueError, PrivatePathError) as exc:
+                from agent_reach.utils.text import scrub_url_credentials
 
-            print("✅ Twitter cookies 已保存到 ~/.agent-reach/config.yaml")
+                print(
+                    "agent-reach configure: error: could not write "
+                    f"~/.agent-reach/twitter.env: {scrub_url_credentials(exc)}",
+                    file=sys.stderr,
+                )
+                raise SystemExit(1) from None
+
+            print(
+                "✅ Twitter cookies 已保存到 ~/.agent-reach/config.yaml "
+                "和 ~/.agent-reach/twitter.env"
+            )
+            print("  当前 Shell 加载：. ~/.agent-reach/twitter.env")
             if getattr(args, "sync_legacy_twitter", False):
                 from agent_reach.cookie_extract import (
                     _sync_bird_env,
@@ -1296,8 +1301,11 @@ def _cmd_configure(args):
         else:
             print("[X] Could not find auth_token and ct0 in your input.")
             print("   Accepted formats:")
-            print("   1. agent-reach configure twitter-cookies AUTH_TOKEN CT0")
-            print('   2. agent-reach configure twitter-cookies "auth_token=xxx; ct0=yyy; ..."')
+            print(
+                "   Recommended: agent-reach configure "
+                "twitter-cookies --stdin"
+            )
+            print("   Then paste a Cookie-Editor Header String and send EOF.")
             raise SystemExit(1)
 
     elif args.key == "youtube-cookies":
@@ -1311,26 +1319,34 @@ def _cmd_configure(args):
 
     elif args.key == "github-token":
         config.set("github_token", value)
-        print(f"✅ GitHub token configured!")
+        print("✅ GitHub token configured!")
 
     elif args.key == "groq-key":
         config.set("groq_api_key", value)
-        print(f"✅ Groq key configured!")
+        print("✅ Groq key configured!")
 
     elif args.key == "openai-key":
         config.set("openai_api_key", value)
-        print(f"✅ OpenAI key configured!")
+        print("✅ OpenAI key configured!")
 
 
 def _cmd_transcribe(args):
-    """Transcribe a URL or local audio file via Whisper (Groq → OpenAI fallback)."""
+    """Transcribe a URL or local audio file via an explicitly selected provider."""
     from pathlib import Path
 
     from agent_reach.transcribe import TranscribeError, transcribe
     from agent_reach.utils.text import scrub_url_credentials
 
     try:
-        text = transcribe(args.source, provider=args.provider)
+        text = transcribe(
+            args.source,
+            provider=args.provider,
+            allow_provider_fallback=getattr(
+                args,
+                "allow_provider_fallback",
+                False,
+            ),
+        )
     except TranscribeError as e:
         print(f"❌ {scrub_url_credentials(e)}")
         sys.exit(1)
@@ -1361,6 +1377,21 @@ def _parse_twitter_cookie_input(value: str):
         ct0 = parts[1]
 
     return auth_token, ct0
+
+
+def _write_twitter_env(auth_token: str, ct0: str):
+    """Write a sourceable owner-only environment file for twitter-cli."""
+    import shlex
+    from pathlib import Path
+
+    from agent_reach.utils.paths import atomic_write_private_text
+
+    env_path = Path.home() / ".agent-reach" / "twitter.env"
+    payload = (
+        f"export TWITTER_AUTH_TOKEN={shlex.quote(auth_token)}\n"
+        f"export TWITTER_CT0={shlex.quote(ct0)}\n"
+    )
+    return atomic_write_private_text(env_path, payload)
 
 
 def _configure_xhs_cookies(value) -> bool:
@@ -1682,7 +1713,7 @@ def _cmd_uninstall(args):
         try:
             result = subprocess.run(
                 [
-                    "mcporter",
+                    resolve_command("mcporter"),
                     "config",
                     "list",
                     "--json",
@@ -1784,7 +1815,7 @@ def _cmd_setup():
             )
 
             r = subprocess.run(
-                ["mcporter", "config", "list", "--json"],
+                [resolve_command("mcporter"), "config", "list", "--json"],
                 capture_output=True,
                 encoding="utf-8",
                 errors="replace",
@@ -1800,7 +1831,7 @@ def _cmd_setup():
                 if setup_now in ("", "y", "yes"):
                     add_r = subprocess.run(
                         [
-                            "mcporter",
+                            resolve_command("mcporter"),
                             "config",
                             "add",
                             "exa",
@@ -1826,7 +1857,7 @@ def _cmd_setup():
     print("  获取: https://github.com/settings/tokens (无需任何权限)")
     current = config.get("github_token")
     if current:
-        print(f"  当前状态: ✅ 已配置")
+        print("  当前状态: ✅ 已配置")
     else:
         key = input("  GITHUB_TOKEN (回车跳过): ").strip()
         if key:
@@ -1847,7 +1878,7 @@ def _cmd_setup():
     print("  免费额度，注册: https://console.groq.com")
     current = config.get("groq_api_key")
     if current:
-        print(f"  当前状态: ✅ 已配置")
+        print("  当前状态: ✅ 已配置")
     else:
         key = input("  GROQ_API_KEY (回车跳过): ").strip()
         if key:
@@ -1978,10 +2009,10 @@ def _is_newer_version(remote: str, local: str) -> bool:
         except ValueError:
             return None
 
-    r, l = parse(remote), parse(local)
-    if r is None or l is None:
+    remote_version, local_version = parse(remote), parse(local)
+    if remote_version is None or local_version is None:
         return remote != local  # unparseable — fall back to old behavior
-    return r > l
+    return remote_version > local_version
 
 
 def _cmd_check_update():
@@ -2014,7 +2045,7 @@ def _cmd_check_update():
             print()
             print(_UPDATE_INSTRUCTIONS)
             return "update_available"
-        print(f"✅ 已是最新版本")
+        print("✅ 已是最新版本")
         return "up_to_date"
 
     release_err = _classify_github_response_error(resp)
@@ -2051,9 +2082,9 @@ def _cmd_watch():
 
     Only outputs problems. If everything is fine, outputs a single line.
     """
+    from agent_reach import __version__
     from agent_reach.config import Config
     from agent_reach.doctor import check_all
-    from agent_reach import __version__
 
     config = Config(read_only=True)
     issues = []
@@ -2092,8 +2123,8 @@ def _cmd_watch():
         print(f"Agent Reach: 全部正常 ({ok}/{total} 渠道可用，v{__version__} 已是最新)")
         return
 
-    print(f"Agent Reach 监控报告")
-    print(f"=" * 40)
+    print("Agent Reach 监控报告")
+    print("=" * 40)
     print(f"版本: v{__version__}  |  渠道: {ok}/{total}")
 
     if issues:

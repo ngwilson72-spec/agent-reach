@@ -90,7 +90,8 @@ Update Agent Reach: https://raw.githubusercontent.com/Panniantong/agent-reach/ma
 Install Agent Reach: https://raw.githubusercontent.com/Panniantong/agent-reach/main/docs/install.md
 ```
 
-에이전트가 자동으로 설치하고, 환경을 감지하고, 준비된 항목을 알려줍니다.
+에이전트는 먼저 읽기 전용으로 환경을 확인합니다. 실제 도구 설치와 설정 쓰기는
+명시적인 `--system` 플래그가 있어야 합니다.
 
 > 🔄 **이미 설치하셨나요?** 한 번에 업데이트:
 > ```
@@ -103,6 +104,7 @@ Install Agent Reach: https://raw.githubusercontent.com/Panniantong/agent-reach/m
 ```bash
 pip install https://github.com/Panniantong/agent-reach/archive/main.zip
 agent-reach install --env=auto
+agent-reach install --env=auto --system
 ```
 </details>
 
@@ -115,7 +117,7 @@ npx skills add Panniantong/Agent-Reach@agent-reach
 
 Skill이 설치된 후, 에이전트는 `agent-reach` CLI 사용 가능 여부를 자동 감지하고 필요한 경우 설치합니다.
 
-> `agent-reach install`을 통해 설치하면 Skill이 자동으로 등록됩니다 — 추가 단계 불필요.
+> `agent-reach install --system`을 사용하면 Skill이 자동으로 등록됩니다.
 </details>
 
 ---
@@ -127,7 +129,7 @@ Skill이 설치된 후, 에이전트는 `agent-reach` CLI 사용 가능 여부�
 - "이 링크 읽어줘" → 모든 웹 페이지에 대해 `curl https://r.jina.ai/URL`
 - "이 GitHub 저장소는 무엇인가요?" → `gh repo view owner/repo`
 - "이 비디오는 무엇을 다루나요?" → 자막을 위해 `yt-dlp --dump-json URL`
-- "이 트윗 읽어줘" → `TWITTER_AUTH_TOKEN` / `TWITTER_CT0` 설정 후 `twitter tweet URL`
+- "이 트윗 읽어줘" → `~/.agent-reach/twitter.env`를 불러온 후 `twitter tweet URL`
 - "이 RSS 구독해줘" → 피드 파싱을 위해 `feedparser`
 - "GitHub에서 LLM 프레임워크 검색" → `gh search repos "LLM framework"`
 
@@ -143,9 +145,9 @@ Skill이 설치된 후, 에이전트는 `agent-reach` CLI 사용 가능 여부�
 
 에이전트에 "Twitter 쿠키 설정 도와줘"라고 말하세요. Cookie-Editor 수동
 내보내기 절차를 안내합니다. 저장한 값은 `agent-reach doctor`가 명시적
-자격 증명의 존재 여부를 확인할 때만 사용하며, doctor는 `twitter status`를
-실행하지 않습니다. 직접 실행하는 `twitter` 프로세스에는
-`TWITTER_AUTH_TOKEN`과 `TWITTER_CT0`를 명시적으로 전달해야 합니다.
+자격 증명은 소유자만 읽을 수 있는 `~/.agent-reach/twitter.env`에 저장됩니다.
+직접 `twitter`를 실행하기 전에 이 파일을 불러오세요. doctor는
+`twitter status`를 실행하지 않습니다.
 
 ### 🌐 Proxy — 월 $1, 서버 전용
 
@@ -229,7 +231,7 @@ channels/
 | RSS 읽기 | [feedparser](https://github.com/kurtmckee/feedparser) | Python 생태계 표준, 2.3K stars |
 | XiaoHongShu | [OpenCLI](https://github.com/jackwener/opencli) (데스크톱) ▸ [xiaohongshu-mcp](https://github.com/xpzouying/xiaohongshu-mcp) (서버) ▸ xhs-cli | OpenCLI는 사용자가 관리하는 기존 세션만 사용하며, 그 외에는 Cookie-Editor로 수동 설정 |
 | Douyin | [douyin-mcp-server](https://github.com/yzfly/douyin-mcp-server) | MCP 서버, 로그인 불필요, 비디오 파싱 + 워터마크 없는 다운로드 |
-| LinkedIn | [linkedin-scraper-mcp](https://github.com/stickerdaniel/linkedin-mcp-server) | 1.2K stars, MCP 서버, 브라우저 자동화 |
+| LinkedIn | [mcp-server-linkedin](https://github.com/stickerdaniel/linkedin-mcp-server) | MCP 서버, 브라우저 자동화 |
 | WeChat Articles | [Exa](https://exa.ai) (검색 + 읽기) + [Camoufox](https://github.com/daijro/camoufox) (선택) | 설정 없이 검색 + 전체 글 읽기 |
 | Weibo | `mcporter` | `mcporter call 'weibo.get_trendings(limit: 10)'` |
 | Xiaoyuzhou Podcast | `transcribe.sh` | `bash ~/.agent-reach/tools/xiaoyuzhou/transcribe.sh <URL>` |
@@ -255,7 +257,7 @@ channels/
 <details>
 <summary><strong>AI 에이전트로 Twitter/X를 API 비용 없이 검색하는 방법?</strong></summary>
 
-Agent Reach는 cookie 기반 인증을 사용하는 [twitter-cli](https://github.com/public-clis/twitter-cli)를 사용합니다. Cookie-Editor로 수동 내보낸 뒤 `agent-reach configure twitter-cookies "..."`로 저장합니다. 이 값은 doctor의 설정 확인용이며 실시간 인증 성공을 뜻하지 않습니다. `twitter search "query" -n 10`을 직접 실행하는 프로세스에는 `TWITTER_AUTH_TOKEN`과 `TWITTER_CT0`를 명시적으로 전달해야 합니다.
+Agent Reach는 cookie 기반 인증을 사용하는 [twitter-cli](https://github.com/public-clis/twitter-cli)를 사용합니다. Cookie-Editor로 수동 내보낸 뒤 `agent-reach configure twitter-cookies --stdin`으로 저장합니다. 자격 증명은 `~/.agent-reach/twitter.env`에 저장되며, 이를 불러온 후 `twitter search "query" -n 10`을 실행합니다. doctor는 실시간 인증을 실행하지 않습니다.
 </details>
 
 <details>
@@ -331,7 +333,7 @@ douyin-mcp-server를 설치한 다음, 에이전트가 `mcporter call 'douyin.pa
 
 ## 크레딧
 
-[twitter-cli](https://github.com/public-clis/twitter-cli) · [rdt-cli](https://github.com/public-clis/rdt-cli) · [xhs-cli](https://github.com/jackwener/xiaohongshu-cli) · [bili-cli](https://github.com/public-clis/bilibili-cli) · [yt-dlp](https://github.com/yt-dlp/yt-dlp) · [Jina Reader](https://github.com/jina-ai/reader) · [Exa](https://exa.ai) · [mcporter](https://github.com/nicobailon/mcporter) · [feedparser](https://github.com/kurtmckee/feedparser) · [douyin-mcp-server](https://github.com/yzfly/douyin-mcp-server) · [linkedin-scraper-mcp](https://github.com/stickerdaniel/linkedin-mcp-server)
+[twitter-cli](https://github.com/public-clis/twitter-cli) · [rdt-cli](https://github.com/public-clis/rdt-cli) · [xhs-cli](https://github.com/jackwener/xiaohongshu-cli) · [bili-cli](https://github.com/public-clis/bilibili-cli) · [yt-dlp](https://github.com/yt-dlp/yt-dlp) · [Jina Reader](https://github.com/jina-ai/reader) · [Exa](https://exa.ai) · [mcporter](https://github.com/nicobailon/mcporter) · [feedparser](https://github.com/kurtmckee/feedparser) · [douyin-mcp-server](https://github.com/yzfly/douyin-mcp-server) · [mcp-server-linkedin](https://github.com/stickerdaniel/linkedin-mcp-server)
 
 ## 연락처
 

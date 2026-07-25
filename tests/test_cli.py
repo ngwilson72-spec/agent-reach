@@ -4,12 +4,14 @@
 import shutil
 import subprocess
 from argparse import Namespace
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 import requests
 
 import agent_reach.cli as cli
+from agent_reach import __version__
 from agent_reach.cli import main
 from agent_reach.config import Config
 
@@ -21,7 +23,10 @@ class TestCLI:
                 main()
         assert exc_info.value.code == 0
         captured = capsys.readouterr()
-        assert "Agent Reach v" in captured.out
+        assert "Agent Reach v1.6.0" in captured.out
+        assert __version__ == "1.6.0"
+        pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+        assert 'version = "1.6.0"' in pyproject.read_text(encoding="utf-8")
 
     def test_no_command_shows_help(self, capsys):
         with pytest.raises(SystemExit) as exc_info:
@@ -103,6 +108,28 @@ class TestCLI:
         assert out_file.read_text(encoding="utf-8").strip() == "saved text"
         assert "Transcript written" in capsys.readouterr().out
 
+    def test_transcribe_provider_fallback_requires_explicit_flag(self):
+        with patch(
+            "agent_reach.transcribe.transcribe",
+            return_value="hello transcript",
+        ) as mock_transcribe:
+            with patch(
+                "sys.argv",
+                [
+                    "agent-reach",
+                    "transcribe",
+                    "audio.mp3",
+                    "--allow-provider-fallback",
+                ],
+            ):
+                main()
+
+        mock_transcribe.assert_called_once_with(
+            "audio.mp3",
+            provider="auto",
+            allow_provider_fallback=True,
+        )
+
     def test_parse_twitter_cookie_input_separate_values(self):
         auth_token, ct0 = cli._parse_twitter_cookie_input("token123 ct0abc")
         assert auth_token == "token123"
@@ -166,7 +193,9 @@ class TestCLI:
         cli._install_rdt_cli()
 
         out = capsys.readouterr().out
-        assert commands == [["pipx", "install", cli._RDT_GIT_SOURCE]]
+        assert commands == [
+            ["/usr/local/bin/pipx", "install", cli._RDT_GIT_SOURCE]
+        ]
         assert "✅ rdt-cli installed" in out
 
     def test_install_reddit_deps_routes_by_environment(self, monkeypatch):
@@ -212,6 +241,7 @@ class TestCLI:
             Namespace(
                 env="auto",
                 proxy="",
+                system=True,
                 safe=False,
                 dry_run=False,
                 channels="facebook,instagram,opencli",
