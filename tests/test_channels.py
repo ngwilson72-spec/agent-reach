@@ -1450,104 +1450,73 @@ class TestGitHubChannel:
 
 
 class TestLinkedInChannel:
-    def test_mcporter_is_never_executed(
-        self, monkeypatch, tmp_path
-    ):
-        monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(shutil, "which", lambda _: "/usr/local/bin/mcporter")
-        monkeypatch.setattr(
-            subprocess,
-            "run",
-            lambda *_args, **_kwargs: pytest.fail(
-                "Doctor must not execute mcporter"
-            ),
-        )
-        from agent_reach.channels.linkedin import LinkedInChannel
-        ch = LinkedInChannel()
-        status, msg = ch.check()
-        assert status == "off"
-        assert ch.active_backend is None
+    """LinkedIn moved from linkedin-scraper-mcp to the OpenCLI browser session.
 
-    def test_configured_linkedin_is_not_false_positive_active(
-        self, monkeypatch, tmp_path
-    ):
-        monkeypatch.chdir(tmp_path)
-        config_path = tmp_path / "config" / "mcporter.json"
-        config_path.parent.mkdir()
-        config_path.write_text(
-            json.dumps(
-                {
-                    "mcpServers": {
-                        "linkedin-scraper": {"command": "linkedin-mcp"}
-                    },
-                    "imports": [],
-                }
-            ),
-            encoding="utf-8",
-        )
-        monkeypatch.setattr(shutil, "which", lambda _: "/usr/local/bin/mcporter")
+    Health reporting stays conservative per upstream policy: a connected
+    bridge reports warn, never ok, because Doctor does not execute platform
+    commands and therefore cannot verify the login.
+    """
+
+    def test_can_handle_common_urls(self):
+        from agent_reach.channels.linkedin import LinkedInChannel
+
+        ch = LinkedInChannel()
+        assert ch.can_handle("https://www.linkedin.com/in/someone/")
+        assert ch.can_handle("https://linkedin.com/jobs/view/123/")
+        assert not ch.can_handle("https://facebook.com/someone")
+
+    def test_can_handle_rejects_lookalike_hosts(self):
+        from agent_reach.channels.linkedin import LinkedInChannel
+
+        ch = LinkedInChannel()
+        assert not ch.can_handle("https://linkedin.com.evil.test/in/someone")
+        assert not ch.can_handle("https://linkedin.com@evil.test/in/someone")
+
+    def test_mcporter_is_never_executed(self, monkeypatch):
         monkeypatch.setattr(
             subprocess,
             "run",
             lambda *_args, **_kwargs: pytest.fail(
-                "Doctor must not execute mcporter"
+                "LinkedIn no longer uses mcporter; Doctor must not run it"
+            ),
+        )
+        monkeypatch.setattr(
+            "agent_reach.backends.opencli_status",
+            lambda: OpenCLIStatus(
+                installed=True, extension_connected=True, version="1.8.5"
             ),
         )
         from agent_reach.channels.linkedin import LinkedInChannel
+
+        LinkedInChannel().check()
+
+    def test_connected_bridge_is_unverified_not_active(self, monkeypatch):
+        monkeypatch.setattr(
+            "agent_reach.backends.opencli_status",
+            lambda: OpenCLIStatus(
+                installed=True, extension_connected=True, version="1.8.5"
+            ),
+        )
+        from agent_reach.channels.linkedin import LinkedInChannel
+
         ch = LinkedInChannel()
         status, msg = ch.check()
         assert status == "warn"
-        assert "未启动" in msg
         assert ch.active_backend is None
+        assert "linkedin.com" in msg
 
-    def test_config_metadata_containing_linkedin_is_not_a_backend(
-        self, monkeypatch, tmp_path
-    ):
-        monkeypatch.chdir(tmp_path)
-        config_path = tmp_path / "config" / "mcporter.json"
-        config_path.parent.mkdir()
-        config_path.write_text(
-            json.dumps(
-                {
-                    "mcpServers": {
-                        "unrelated": {
-                            "baseUrl": "http://linkedin-project.test/mcp"
-                        }
-                    },
-                    "imports": [],
-                }
-            ),
-            encoding="utf-8",
+    def test_off_without_backend_when_opencli_missing(self, monkeypatch):
+        monkeypatch.setattr(
+            "agent_reach.backends.opencli_status",
+            lambda: OpenCLIStatus(installed=False),
         )
-        monkeypatch.setattr(shutil, "which", lambda _: "/usr/local/bin/mcporter")
         from agent_reach.channels.linkedin import LinkedInChannel
 
-        ch = LinkedInChannel()
-        status, _ = ch.check()
-        assert status == "off"
-        assert ch.active_backend is None
-
-    def test_off_without_backend_when_linkedin_not_configured(
-        self, monkeypatch, tmp_path
-    ):
-        monkeypatch.chdir(tmp_path)
-        config_path = tmp_path / "config" / "mcporter.json"
-        config_path.parent.mkdir()
-        config_path.write_text(
-            json.dumps(
-                {
-                    "mcpServers": {"exa": {"baseUrl": "https://example.test"}},
-                    "imports": [],
-                }
-            ),
-            encoding="utf-8",
-        )
-        monkeypatch.setattr(shutil, "which", lambda _: "/usr/local/bin/mcporter")
-        from agent_reach.channels.linkedin import LinkedInChannel
         ch = LinkedInChannel()
         status, msg = ch.check()
         assert status == "off"
         assert ch.active_backend is None
+        assert "agent-reach install --channels opencli" in msg
 
 
 class TestExaSearchChannel:
